@@ -160,13 +160,23 @@ def inspect_product(browser, url, title):
             "temporarily unavailable",
         ]
 
-        if any(phrase in body for phrase in unavailable_phrases):
-            print("Status: unavailable")
-            return {
-                "title": title,
-                "url": final_url,
-                "status": "unavailable",
-            }
+       matched_phrase = next(
+    (phrase for phrase in unavailable_phrases if phrase in body),
+    None
+)
+
+if matched_phrase:
+    print(f"Status: unavailable (Text: {matched_phrase})")
+    print(f"Produktseite: {page.url}")
+
+    index = body.find(matched_phrase)
+    print(f"Kontext: {body[max(0, index-150):index+250]}")
+
+    return {
+        "title": title,
+        "url": page.url,
+        "status": "unavailable",
+    }
 
         buttons = page.locator(
             "button, [role='button'], input[type='submit']"
