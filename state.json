@@ -1,4 +1,10 @@
 {
-  "status": "unknown",
-  "url": "https://direct.playstation.com/de-de/hardware/ps5"
+  "status": "available",
+  "category_url": "https://direct.playstation.com/de-de/hardware/ps5",
+  "available_urls": [
+    "https://direct.playstation.com/de-de/de-de/ps5",
+    "https://www.playstation.com/de-de/ps5/",
+    "https://www.playstation.com/de-de/ps5/ps5-entertainment/",
+    "https://www.playstation.com/de-de/ps5/ps5-pro/"
+  ]
 }
