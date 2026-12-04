@@ -51,6 +51,33 @@ Besser ist eine einzelne Produktdetailseite für genau das Modell, das du kaufen
 
 Danach läuft die Prüfung automatisch alle fünf Minuten. Eine Telegram-Nachricht wird beim Wechsel zu „available“ gesendet. Ein unklarer Seitenstatus löst bewusst keinen Alarm aus.
 
+### 6. Zuverlässiger 5-Minuten-Takt über cron-job.org
+
+GitHubs eigener Zeitplan (`schedule`) startet oft verspätet oder gar nicht. Deshalb löst der kostenlose Dienst cron-job.org den Workflow alle fünf Minuten über die GitHub-API aus. Der GitHub-Zeitplan läuft nur noch alle 30 Minuten als Rückfallebene.
+
+**a) GitHub-Token erstellen** (nur für dieses Repo, darf nur Workflows starten)
+
+1. GitHub → **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**
+2. Name: `cron-job-ps5-monitor`, Ablaufdatum: möglichst lang (Erinnerung im Kalender setzen)
+3. **Repository access → Only select repositories → `ps5-monitor`**
+4. **Permissions → Repository permissions → Actions: Read and write** (sonst nichts)
+5. Token kopieren. Er wird nur einmal angezeigt.
+
+**b) Cronjob anlegen** auf https://console.cron-job.org (kostenloses Konto)
+
+- URL: `https://api.github.com/repos/felixhilck/ps5-monitor/actions/workflows/ps5-monitor.yml/dispatches`
+- Zeitplan: alle 5 Minuten
+- Erweitert → Request-Methode: **POST**
+- Header:
+  - `Authorization`: `Bearer <TOKEN>`
+  - `Accept`: `application/vnd.github+json`
+  - `X-GitHub-Api-Version`: `2022-11-28`
+  - `Content-Type`: `application/json`
+- Request-Body: `{"ref":"main"}`
+- Benachrichtigung bei Fehlschlag aktivieren
+
+Erfolg erkennt man an der Antwort **204** in der Verlaufsansicht von cron-job.org und an neuen Läufen mit dem Auslöser `workflow_dispatch` unter **Actions**. Bei **401** ist der Token falsch oder abgelaufen, bei **403/404** fehlt die Berechtigung „Actions: Read and write“ oder das Repo ist nicht ausgewählt.
+
 ## Wichtige Hinweise
 
 - Die Erkennung basiert auf sichtbaren Texten wie „In den Warenkorb“ und „Derzeit nicht vorrätig“. PlayStation kann Texte oder Seitentechnik ändern; dann müssen die Suchbegriffe in `monitor.py` angepasst werden.

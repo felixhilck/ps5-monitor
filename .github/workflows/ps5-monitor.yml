@@ -1,14 +1,17 @@
-# trigger
 name: PS5 availability monitor
 
 on:
-  schedule:
-    - cron: "*/5 * * * *"
+  # Haupttakt: cron-job.org startet den Workflow alle 5 Minuten über die GitHub-API
+  # (workflow_dispatch). GitHubs eigener Zeitplan ist unzuverlässig und dient nur als
+  # Rückfallebene, falls der externe Auslöser ausfällt.
   workflow_dispatch:
+  schedule:
+    - cron: "*/30 * * * *"
 
 permissions:
   contents: write
 
+# Nie zwei Prüfungen gleichzeitig; ein weiterer Auslöser wartet, bis die laufende fertig ist.
 concurrency:
   group: ps5-monitor
   cancel-in-progress: false
@@ -16,20 +19,40 @@ concurrency:
 jobs:
   check-stock:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          # Immer den neuesten Stand von main holen (nicht den Stand zum Auslösezeitpunkt),
+          # damit ein wartender Lauf die gerade gespeicherte state.json sieht und
+          # keinen doppelten Alarm schickt.
+          ref: main
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          python -m playwright install --with-deps chromium
+      - name: Install Python packages
+        run: pip install -r requirements.txt
+
+      - name: Cache Playwright browser
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Install Chromium (cache miss)
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: python -m playwright install --with-deps chromium
+
+      - name: Install Chromium system libraries (cache hit)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: python -m playwright install-deps chromium
 
       - name: Check PlayStation availability
         env:
@@ -45,5 +68,6 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add state.json
             git commit -m "Update PS5 availability state"
+            git pull --rebase --quiet origin main
             git push
           fi
