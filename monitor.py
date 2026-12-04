@@ -1,4 +1,3 @@
-
 import json
 import os
 import re
@@ -60,11 +59,17 @@ def send_telegram(message):
 
 def is_product_url(url):
     parsed = urlparse(url)
-
     return (
         parsed.scheme == "https"
-        and parsed.netloc.lower() == "direct.playstation.com"
-        and parsed.path.startswith("/de-de/buy-consoles/")
+        and parsed.netloc.lower() in (
+            "playstation.com",
+            "www.playstation.com",
+            "direct.playstation.com",
+        )
+        and (
+            "/product/" in parsed.path
+            or "/api/pdp-redirect/" in parsed.path
+        )
     )
 
 
@@ -103,7 +108,10 @@ def collect_products(page):
 
     for item in candidates:
         title = re.sub(r"\s+", " ", item["title"]).strip()
-        url = item["href"].split("?")[0].rstrip("/")
+        url = item["href"].split("?")[0]
+
+        if not re.search(r"\\bps5\\b|playstation.?5", title, re.I):
+            continue
 
         if not is_product_url(url):
             continue
@@ -111,7 +119,7 @@ def collect_products(page):
         if not is_ps5_product(title, url):
             continue
 
-        products[url] = title or "PS5-Konsole"
+        products[item["href"]] = title or "PS5-Konsole"
 
     return products
 
@@ -130,31 +138,36 @@ def inspect_product(browser, url, title):
 
         page.wait_for_timeout(3000)
 
-        # Keine Weiterleitungen auf allgemeine PlayStation-Seiten zulassen.
-        if not is_product_url(page.url):
-            print("Status: unknown (Weiterleitung)")
+        final_url = page.url
+
+        # Nur echte Produktdetailseiten akzeptieren.
+        if "/product/" not in urlparse(final_url).path:
+            print(f"Status: unknown (keine Produktseite: {final_url})")
             return {
                 "title": title,
-                "url": url,
+                "url": final_url,
                 "status": "unknown",
             }
 
         body = page.locator("body").inner_text().lower()
 
-        # Explizite Nicht-verfügbar-Meldungen haben Vorrang.
-        if any(
-            re.search(pattern, body, re.IGNORECASE)
-            for pattern in OUT_OF_STOCK
-        ):
-            print("Status: unavailable")
+        unavailable_phrases = [
+            "derzeit nicht vorrätig",
+            "nicht zum kauf erhältlich",
+            "nicht verfügbar",
+            "ausverkauft",
+            "out of stock",
+            "temporarily unavailable",
+        ]
 
+        if any(phrase in body for phrase in unavailable_phrases):
+            print("Status: unavailable")
             return {
                 "title": title,
-                "url": url,
+                "url": final_url,
                 "status": "unavailable",
             }
 
-        # Nur sichtbare, aktive Kauf-Buttons prüfen.
         buttons = page.locator(
             "button, [role='button'], input[type='submit']"
         ).evaluate_all("""
@@ -178,31 +191,35 @@ def inspect_product(browser, url, title):
             ).trim())
         """)
 
+        purchase_phrases = [
+            "in den warenkorb",
+            "add to cart",
+            "jetzt kaufen",
+            "buy now",
+        ]
+
         for button in buttons:
-            normalized = re.sub(
-                r"\s+", " ", button
-            ).strip().lower()
+            normalized = re.sub(r"\\s+", " ", button).strip().lower()
 
-            if normalized in PURCHASE_BUTTONS:
+            if normalized in purchase_phrases:
                 print(f"Status: available ({button})")
-
                 return {
                     "title": title,
-                    "url": url,
+                    "url": final_url,
                     "status": "available",
                 }
 
-        print("Status: unknown (kein eindeutiger Kauf-Button)")
+        print("Status: unknown (kein aktiver Kauf-Button)")
+        print(f"Gefundene Buttons: {buttons[:15]}")
 
         return {
             "title": title,
-            "url": url,
+            "url": final_url,
             "status": "unknown",
         }
 
     except PlaywrightTimeoutError:
         print("Status: unknown (Timeout)")
-
         return {
             "title": title,
             "url": url,
@@ -211,7 +228,6 @@ def inspect_product(browser, url, title):
 
     finally:
         page.close()
-
 
 def inspect_products():
     with sync_playwright() as p:
