@@ -1,185 +1,359 @@
+
 import json
 import os
 import re
 import sys
 from pathlib import Path
-from urllib.parse import urlparse, urljoin
+from urllib.parse import urlparse
 
 import requests
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
-# Category page: collect all PS5 console products, then inspect each product page.
 CATEGORY_URL = (
     os.environ.get("PS5_URL", "").strip()
     or "https://direct.playstation.com/de-de/hardware/ps5"
 )
+
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 STATE_FILE = Path("state.json")
 
-IN_STOCK = [
-    r"\bin den warenkorb\b",
-    r"\bjetzt kaufen\b",
-    r"\badd to cart\b",
-    r"\bbuy now\b",
-]
 OUT_OF_STOCK = [
-    r"\bderzeit nicht vorrätig\b",
-    r"\bnicht zum kauf erhältlich\b",
-    r"\bnicht verfügbar\b",
-    r"\bausverkauft\b",
-    r"\bout of stock\b",
-    r"\btemporarily unavailable\b",
+    r"derzeit nicht vorrätig",
+    r"nicht zum kauf erhältlich",
+    r"nicht verfügbar",
+    r"ausverkauft",
+    r"out of stock",
+    r"temporarily unavailable",
 ]
 
-def send_telegram(message: str) -> None:
+PURCHASE_BUTTONS = [
+    "in den warenkorb",
+    "add to cart",
+    "jetzt kaufen",
+    "buy now",
+]
+
+
+def send_telegram(message):
     response = requests.post(
         f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-        data={"chat_id": CHAT_ID, "text": message, "disable_web_page_preview": False},
+        data={
+            "chat_id": CHAT_ID,
+            "text": message,
+            "disable_web_page_preview": False,
+        },
         timeout=20,
     )
-    response.raise_for_status()
-    payload = response.json()
-    if not payload.get("ok"):
-        raise RuntimeError(f"Telegram API error: {payload}")
 
-def classify(text: str) -> str:
-    text = text.lower()
-    unavailable = any(re.search(p, text, re.IGNORECASE) for p in OUT_OF_STOCK)
-    available = any(re.search(p, text, re.IGNORECASE) for p in IN_STOCK)
-    if available and not unavailable:
-        return "available"
-    if unavailable:
-        return "unavailable"
-    return "unknown"
+    try:
+        result = response.json()
+    except ValueError:
+        response.raise_for_status()
+        raise RuntimeError("Ungültige Telegram-Antwort")
 
-def is_ps5_console(title: str, href: str) -> bool:
-    value = f"{title} {href}".lower()
-    # Keep console products and bundles; avoid games, controllers and accessories.
+    if response.status_code != 200 or not result.get("ok"):
+        raise RuntimeError(
+            f"Telegram-Fehler: {result.get('description')}"
+        )
+
+
+def is_product_url(url):
+    parsed = urlparse(url)
+
+    return (
+        parsed.scheme == "https"
+        and parsed.netloc.lower() == "direct.playstation.com"
+        and parsed.path.startswith("/de-de/buy-consoles/")
+    )
+
+
+def is_ps5_product(title, url):
+    value = f"{title} {url}".lower()
+
     if not re.search(r"\bps5\b|playstation.?5", value):
         return False
-    excluded = (
-        "controller", "dualsense", "headset", "portal", "zubehör",
-        "accessor", "spiel", "game", "charging", "cover", "faceplate",
-    )
+
+    excluded = [
+        "controller",
+        "dualsense",
+        "headset",
+        "portal",
+        "zubehör",
+        "accessory",
+        "spiel",
+        "game",
+        "charging",
+        "cover",
+        "faceplate",
+    ]
+
     return not any(word in value for word in excluded)
+
+
+def collect_products(page):
+    candidates = page.locator("a[href]").evaluate_all("""
+        elements => elements.map(a => ({
+            title: (a.innerText || a.getAttribute("aria-label") || "").trim(),
+            href: a.href
+        }))
+    """)
+
+    products = {}
+
+    for item in candidates:
+        title = re.sub(r"\s+", " ", item["title"]).strip()
+        url = item["href"].split("?")[0].rstrip("/")
+
+        if not is_product_url(url):
+            continue
+
+        if not is_ps5_product(title, url):
+            continue
+
+        products[url] = title or "PS5-Konsole"
+
+    return products
+
+
+def inspect_product(browser, url, title):
+    page = browser.new_page(locale="de-DE")
+
+    try:
+        print(f"Prüfe Produkt: {title} – {url}")
+
+        page.goto(
+            url,
+            wait_until="domcontentloaded",
+            timeout=45000,
+        )
+
+        page.wait_for_timeout(3000)
+
+        # Keine Weiterleitungen auf allgemeine PlayStation-Seiten zulassen.
+        if not is_product_url(page.url):
+            print("Status: unknown (Weiterleitung)")
+            return {
+                "title": title,
+                "url": url,
+                "status": "unknown",
+            }
+
+        body = page.locator("body").inner_text().lower()
+
+        # Explizite Nicht-verfügbar-Meldungen haben Vorrang.
+        if any(
+            re.search(pattern, body, re.IGNORECASE)
+            for pattern in OUT_OF_STOCK
+        ):
+            print("Status: unavailable")
+
+            return {
+                "title": title,
+                "url": url,
+                "status": "unavailable",
+            }
+
+        # Nur sichtbare, aktive Kauf-Buttons prüfen.
+        buttons = page.locator(
+            "button, [role='button'], input[type='submit']"
+        ).evaluate_all("""
+            elements => elements.filter(el => {
+                const style = window.getComputedStyle(el);
+                const rect = el.getBoundingClientRect();
+
+                return (
+                    style.display !== "none" &&
+                    style.visibility !== "hidden" &&
+                    rect.width > 0 &&
+                    rect.height > 0 &&
+                    !el.disabled &&
+                    el.getAttribute("aria-disabled") !== "true"
+                );
+            }).map(el => (
+                el.innerText ||
+                el.value ||
+                el.getAttribute("aria-label") ||
+                ""
+            ).trim())
+        """)
+
+        for button in buttons:
+            normalized = re.sub(
+                r"\s+", " ", button
+            ).strip().lower()
+
+            if normalized in PURCHASE_BUTTONS:
+                print(f"Status: available ({button})")
+
+                return {
+                    "title": title,
+                    "url": url,
+                    "status": "available",
+                }
+
+        print("Status: unknown (kein eindeutiger Kauf-Button)")
+
+        return {
+            "title": title,
+            "url": url,
+            "status": "unknown",
+        }
+
+    except PlaywrightTimeoutError:
+        print("Status: unknown (Timeout)")
+
+        return {
+            "title": title,
+            "url": url,
+            "status": "unknown",
+        }
+
+    finally:
+        page.close()
+
 
 def inspect_products():
     with sync_playwright() as p:
         browser = p.chromium.launch()
-        page = browser.new_page(
-            locale="de-DE",
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-        )
+
+        page = browser.new_page(locale="de-DE")
+
         try:
             print(f"Prüfe PS5-Übersicht: {CATEGORY_URL}")
-            page.goto(CATEGORY_URL, wait_until="domcontentloaded", timeout=60000)
+
+            page.goto(
+                CATEGORY_URL,
+                wait_until="domcontentloaded",
+                timeout=60000,
+            )
+
             page.wait_for_timeout(5000)
 
-            candidates = page.locator("a[href]").evaluate_all("""els => els.map(a => ({
-                title: (a.innerText || a.getAttribute('aria-label') || '').trim(),
-                href: a.href
-            }))""")
+            products = collect_products(page)
 
-            products = {}
-            for item in candidates:
-                title = re.sub(r"\s+", " ", item["title"]).strip()
-                href = item["href"].split("?")[0]
-                parsed = urlparse(href)
-                if parsed.scheme not in ("http", "https"):
-                    continue
-                if not is_ps5_console(title, href):
-                    continue
-                # Avoid links outside Sony's PlayStation Direct / PlayStation shop.
-                if not (parsed.netloc.endswith("playstation.com")):
-                    continue
-                if href.rstrip("/") == page.url.rstrip("/"):
-                    continue
-                products[href] = title or "PS5-Konsole"
+            print(
+                f"Gefundene offizielle PS5-Produktseiten: "
+                f"{len(products)}"
+            )
 
-            print(f"Gefundene PS5-Produktlinks: {len(products)}")
             if not products:
-                print("Keine PS5-Produktlinks auf der Übersichtsseite gefunden.")
                 return "unknown", []
 
             results = []
-            for href, title in products.items():
-                detail = browser.new_page(locale="de-DE")
-                try:
-                    print(f"Prüfe Produkt: {title} – {href}")
-                    detail.goto(href, wait_until="domcontentloaded", timeout=45000)
-                    detail.wait_for_timeout(2500)
-                    text = detail.locator("body").inner_text(timeout=15000).lower()
-                    status = classify(text)
-                    print(f"  Status: {status}")
-                    results.append({"title": title, "url": href, "status": status})
-                except PlaywrightTimeoutError:
-                    print(f"  Status: unknown (Zeitüberschreitung)")
-                    results.append({"title": title, "url": href, "status": "unknown"})
-                finally:
-                    detail.close()
 
-            available = [r for r in results if r["status"] == "available"]
+            for url, title in products.items():
+                results.append(
+                    inspect_product(browser, url, title)
+                )
+
+            available = [
+                p for p in results
+                if p["status"] == "available"
+            ]
+
             if available:
                 return "available", available
-            if results and all(r["status"] == "unavailable" for r in results):
+
+            if results and all(
+                p["status"] == "unavailable"
+                for p in results
+            ):
                 return "unavailable", []
+
             return "unknown", []
+
         finally:
             browser.close()
 
-def main() -> int:
-    parsed = urlparse(CATEGORY_URL)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError("PS5_URL muss eine gültige http(s)-URL sein.")
 
-    status, available_products = inspect_products()
-    print(f"Erkannter Gesamtstatus: {status}")
+def main():
+    parsed = urlparse(CATEGORY_URL)
+
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Ungültige PS5_URL")
 
     previous_available = set()
+
     if STATE_FILE.exists():
         try:
-            previous_data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            previous_available = set(previous_data.get("available_urls", []))
+            previous = json.loads(
+                STATE_FILE.read_text(encoding="utf-8")
+            )
+
+            previous_available = set(
+                previous.get("available_urls", [])
+            )
+
         except (json.JSONDecodeError, OSError):
             pass
 
-    current_urls = {p["url"] for p in available_products}
-    newly_available = [p for p in available_products if p["url"] not in previous_available]
+    status, available_products = inspect_products()
+
+    print(f"Erkannter Gesamtstatus: {status}")
+
+    current_urls = {
+        p["url"] for p in available_products
+    }
+
+    newly_available = [
+        p for p in available_products
+        if p["url"] not in previous_available
+    ]
+
+    # Bei unbekanntem Status den letzten bestätigten Zustand behalten.
+    if status == "available":
+        saved_urls = current_urls
+    elif status == "unavailable":
+        saved_urls = set()
+    else:
+        saved_urls = previous_available
 
     STATE_FILE.write_text(
         json.dumps(
-            {"status": status, "category_url": CATEGORY_URL,
-             "available_urls": sorted(current_urls)},
-            ensure_ascii=False, indent=2
+            {
+                "status": status,
+                "category_url": CATEGORY_URL,
+                "available_urls": sorted(saved_urls),
+            },
+            ensure_ascii=False,
+            indent=2,
         ) + "\n",
         encoding="utf-8",
     )
 
     if newly_available:
         lines = [
-            "🎮 Mögliche PS5-Verfügbarkeit bei PlayStation entdeckt!",
+            "🎮 PS5-Verfügbarkeit bei PlayStation Direct erkannt!",
             "",
-            "Bitte sofort selbst prüfen – die Erkennung kann ein Fehlalarm sein:",
+            "Bitte sofort im Shop prüfen:",
         ]
+
         for product in newly_available[:10]:
-            lines.append(f"- {product['title']}\n{product['url']}")
+            lines.append(
+                f"- {product['title']}\n{product['url']}"
+            )
+
         send_telegram("\n".join(lines))
-        print(f"Telegram-Alarm gesendet: {len(newly_available)} neues/n verfügbare/n Produkt/e.")
+
+        print(
+            f"Telegram-Alarm gesendet: "
+            f"{len(newly_available)} Produkt(e)."
+        )
+
     elif status == "unknown":
-        print("Kein eindeutiger Status. Es wurde kein Alarm ausgelöst.")
+        print(
+            "Unklarer Status. Kein Alarm. "
+            "Letzter bestätigter Zustand bleibt erhalten."
+        )
+
     else:
         print("Keine neue Verfügbarkeit erkannt.")
 
-    return 0
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except PlaywrightTimeoutError as exc:
-        print(f"Zeitüberschreitung beim Laden der PlayStation-Seite: {exc}", file=sys.stderr)
+    except Exception as exc:
+        print(f"FEHLER: {exc}", file=sys.stderr)
         sys.exit(1)
